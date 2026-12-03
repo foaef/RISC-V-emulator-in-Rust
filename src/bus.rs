@@ -1,3 +1,5 @@
+use crate::ram::Ram;
+
 pub const RAM_SIZE: u64 = 1024*1024*1024;
 //kinda copied from rvemu for now its 1GiB of memory 
 
@@ -7,9 +9,9 @@ pub struct Bus {
 }
 
 impl Bus {
-    pub fn new(mem: Vec<u8>) -> Bus {
+    pub fn new() -> Bus {
         Bus{
-            ram: Ram::new(RAM_SIZE)
+            ram: Ram::new(RAM_SIZE as usize)
         }
     }
 
