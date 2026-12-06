@@ -8,7 +8,7 @@ fn boot(file: &String, memsize: usize) -> io::Result<()> {
 	}
 	let mut cpu = Cpu::new(mem);
 	cpu.run();
-	Ok(())
+	std::process::exit(cpu.x[10] as i32); // a0 = 0 means the test passed
 }
 
 fn usage(prog: &String) {

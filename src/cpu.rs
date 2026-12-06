@@ -3,32 +3,34 @@ use std::io;
 
 #[derive(Debug)]
 pub struct Cpu {
-    pub x: [u64; 32],
+	pub x: [u64; 32],
 	pub pc: u64,
-    pub mem: Vec<u8>,
+	pub mem: Vec<u8>,
+	pub reservation: Option<u64>,
 }
 
 impl Cpu {
-    pub fn new(mem: Vec<u8>) -> Cpu {
-        Cpu{ x: [0; 32], pc: 0, mem: mem }
-    }
+	pub fn new(mem: Vec<u8>) -> Cpu {
+		Cpu{ x: [0; 32], pc: 0, mem: mem, reservation: None }
+	}
 
-    pub fn run(&mut self) {
-        loop {
-            let raw: u32 = Instruction::fetch_instruction(&self.mem, self.pc);
-            let instr: Instruction = Instruction::decode_instruction(raw);
-            println!("pc={:#06x}  raw={:#010x}  {:?}", &self.pc, raw, instr);
+	pub fn run(&mut self) {
+		loop {
+			let mut len: u64 = 0;
+			let raw: u32 = Instruction::fetch_instruction(&self.mem, self.pc, &mut len);
+			let instr: Instruction = Instruction::decode_instruction(raw);
+			println!("pc={:#06x}  raw={:#010x}  {:?}", &self.pc, raw, instr);
 
-            if Instruction::execute_instruction(&mut self.x, &mut self.mem, &mut self.pc, instr){
-                break;
-            }
-	    }
-    }
+			if Instruction::execute_instruction(&mut self.x, &mut self.mem, &mut self.pc, &mut self.reservation, instr, len){
+				break;
+			}
+		}
+	}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Instruction {
-// ---- R-type: rd = rs1 <op> rs2 ----
+	// ---- R-type: rd = rs1 <op> rs2 ----
 	Add  { rd: usize, rs1: usize, rs2: usize },
 	Sub  { rd: usize, rs1: usize, rs2: usize },
 	Sll  { rd: usize, rs1: usize, rs2: usize },
@@ -39,6 +41,16 @@ pub enum Instruction {
 	Sra  { rd: usize, rs1: usize, rs2: usize },
 	Or   { rd: usize, rs1: usize, rs2: usize },
 	And  { rd: usize, rs1: usize, rs2: usize },
+
+	// ---- M: multiply / divide ----
+	Mul    { rd: usize, rs1: usize, rs2: usize },
+	Mulh   { rd: usize, rs1: usize, rs2: usize },
+	Mulhsu { rd: usize, rs1: usize, rs2: usize },
+	Mulhu  { rd: usize, rs1: usize, rs2: usize },
+	Div    { rd: usize, rs1: usize, rs2: usize },
+	Divu   { rd: usize, rs1: usize, rs2: usize },
+	Rem    { rd: usize, rs1: usize, rs2: usize },
+	Remu   { rd: usize, rs1: usize, rs2: usize },
 
 	// ---- I-type arithmetic: rd = rs1 <op> imm ----
 	Addi  { rd: usize, rs1: usize, imm: i64 },
@@ -92,6 +104,16 @@ pub enum Instruction {
 	Sllw  { rd: usize, rs1: usize, rs2: usize },
 	Srlw  { rd: usize, rs1: usize, rs2: usize },
 	Sraw  { rd: usize, rs1: usize, rs2: usize },
+	Mulw  { rd: usize, rs1: usize, rs2: usize },
+	Divw  { rd: usize, rs1: usize, rs2: usize },
+	Divuw { rd: usize, rs1: usize, rs2: usize },
+	Remw  { rd: usize, rs1: usize, rs2: usize },
+	Remuw { rd: usize, rs1: usize, rs2: usize },
+
+	// ---- A: atomics, size is 4 for .W and 8 for .D ----
+	Lr  { rd: usize, rs1: usize, size: usize },
+	Sc  { rd: usize, rs1: usize, rs2: usize, size: usize },
+	Amo { rd: usize, rs1: usize, rs2: usize, size: usize, op: AmoOp },
 
 	// ---- System ----
 	Ecall,
@@ -100,6 +122,9 @@ pub enum Instruction {
 
 	Illegal(u32),
 }
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AmoOp { Swap, Add, Xor, And, Or, Min, Max, Minu, Maxu }
 
 //_____________________-helpers__________________________
 fn sign_extend(value: u32, bits: u32) -> i64 {
@@ -121,12 +146,40 @@ fn write(mem: &mut [u8], addr: u64, size: usize, value: u64) {
 	mem[a..a + size].copy_from_slice(&value.to_le_bytes()[..size]);
 }
 
+// grabs bits hi..lo and moves them down to bit 0
+fn field(value: u32, hi: u32, lo: u32) -> u32 {
+	(value >> lo) & ((1 << (hi - lo + 1)) - 1)
+}
+
+// atomics have to be aligned; we don't have traps yet so just panic like Illegal
+fn aligned(addr: u64, size: usize) -> u64 {
+	if addr % size as u64 != 0 {
+		panic!("misaligned atomic access at {:#x}", addr);
+	}
+	addr
+}
+
+// the .W atomics load 32 bits and sign-extend them, same as lw
+fn amo_extend(value: u64, size: usize) -> u64 {
+	if size == 4 { value as i32 as u64 } else { value }
+}
+
 impl Instruction {
-	pub fn fetch_instruction(mem: &[u8], pc: u64) -> u32 {
-		read(mem, pc, 4) as u32
+	// low 2 bits == 0b11 means a normal 4-byte instruction, anything else is a 2-byte compressed one
+	pub fn fetch_instruction(mem: &[u8], pc: u64, len: &mut u64) -> u32 {
+		let a = pc as usize;
+		*len = if mem.get(a).is_some_and(|b| b & 0b11 != 0b11) { 2 } else { 4 };
+		if a + *len as usize > mem.len() {
+			panic!("instruction too short at pc {:#x}", pc);
+		}
+		read(mem, pc, *len as usize) as u32
 	}
 
 	pub fn decode_instruction(instr: u32) -> Instruction {
+		if instr & 0b11 != 0b11 {
+			return Instruction::decode_compressed(instr);
+		}
+
 		// These fields sit in the same bits in every format, so pull them out once.
 		// An instruction that doesn't use one of them just ignores it.
 		let opcode = instr & 0x7F;
@@ -139,7 +192,7 @@ impl Instruction {
 		let imm_i = sign_extend(instr >> 20, 12);
 
 		match opcode {
-			// ---------- R-type: ADD, SUB, SLL, SLT, SLTU, XOR, SRL, SRA, OR, AND ----------
+			// ---------- R-type: ADD ... AND, plus M (MUL ... REMU) which uses funct7 = 0x01 ----------
 			0b0110011 => match (funct3, funct7) {
 				(0x0, 0x00) => Instruction::Add { rd, rs1, rs2 },
 				(0x0, 0x20) => Instruction::Sub { rd, rs1, rs2 },
@@ -151,6 +204,14 @@ impl Instruction {
 				(0x5, 0x20) => Instruction::Sra { rd, rs1, rs2 },
 				(0x6, 0x00) => Instruction::Or { rd, rs1, rs2 },
 				(0x7, 0x00) => Instruction::And { rd, rs1, rs2 },
+				(0x0, 0x01) => Instruction::Mul { rd, rs1, rs2 },
+				(0x1, 0x01) => Instruction::Mulh { rd, rs1, rs2 },
+				(0x2, 0x01) => Instruction::Mulhsu { rd, rs1, rs2 },
+				(0x3, 0x01) => Instruction::Mulhu { rd, rs1, rs2 },
+				(0x4, 0x01) => Instruction::Div { rd, rs1, rs2 },
+				(0x5, 0x01) => Instruction::Divu { rd, rs1, rs2 },
+				(0x6, 0x01) => Instruction::Rem { rd, rs1, rs2 },
+				(0x7, 0x01) => Instruction::Remu { rd, rs1, rs2 },
 				_ => Instruction::Illegal(instr),
 			},
 
@@ -256,15 +317,41 @@ impl Instruction {
 				}
 			}
 
-			// ---------- RV64: ADDW, SUBW, SLLW, SRLW, SRAW ----------
+			// ---------- RV64: ADDW, SUBW, SLLW, SRLW, SRAW, plus MULW ... REMUW ----------
 			0b0111011 => match (funct3, funct7) {
 				(0x0, 0x00) => Instruction::Addw { rd, rs1, rs2 },
 				(0x0, 0x20) => Instruction::Subw { rd, rs1, rs2 },
 				(0x1, 0x00) => Instruction::Sllw { rd, rs1, rs2 },
 				(0x5, 0x00) => Instruction::Srlw { rd, rs1, rs2 },
 				(0x5, 0x20) => Instruction::Sraw { rd, rs1, rs2 },
+				(0x0, 0x01) => Instruction::Mulw { rd, rs1, rs2 },
+				(0x4, 0x01) => Instruction::Divw { rd, rs1, rs2 },
+				(0x5, 0x01) => Instruction::Divuw { rd, rs1, rs2 },
+				(0x6, 0x01) => Instruction::Remw { rd, rs1, rs2 },
+				(0x7, 0x01) => Instruction::Remuw { rd, rs1, rs2 },
 				_ => Instruction::Illegal(instr),
 			},
+
+			// ---------- A: LR, SC and the AMOs, bits 31:27 say which one ----------
+			0b0101111 if funct3 == 0x2 || funct3 == 0x3 => {
+				let size = if funct3 == 0x2 { 4 } else { 8 };
+				let amo = |op| Instruction::Amo { rd, rs1, rs2, size, op };
+
+				match instr >> 27 {
+					0x02 if rs2 == 0 => Instruction::Lr { rd, rs1, size },
+					0x03 => Instruction::Sc { rd, rs1, rs2, size },
+					0x01 => amo(AmoOp::Swap),
+					0x00 => amo(AmoOp::Add),
+					0x04 => amo(AmoOp::Xor),
+					0x0C => amo(AmoOp::And),
+					0x08 => amo(AmoOp::Or),
+					0x10 => amo(AmoOp::Min),
+					0x14 => amo(AmoOp::Max),
+					0x18 => amo(AmoOp::Minu),
+					0x1C => amo(AmoOp::Maxu),
+					_ => Instruction::Illegal(instr),
+				}
+			}
 
 			// ---------- FENCE ----------
 			0b0001111 => match funct3 {
@@ -283,10 +370,90 @@ impl Instruction {
 		}
 	}
 
+	// every compressed instruction is just a shorter way to write a normal one,
+	// so we decode it straight into that. The _p registers are 3 bits and mean x8..x15.
+	fn decode_compressed(c: u32) -> Instruction {
+		use Instruction::*;
 
-    pub fn execute_instruction(x: &mut [u64; 32], mem: &mut [u8], pc: &mut u64, instr: Instruction) -> bool {
+		let funct3 = field(c, 15, 13);
+		let rd = field(c, 11, 7) as usize;
+		let rs2 = field(c, 6, 2) as usize;
+		let rs1_p = 8 + field(c, 9, 7) as usize;
+		let rs2_p = 8 + field(c, 4, 2) as usize;
+		let imm6 = sign_extend(field(c, 12, 12) << 5 | field(c, 6, 2), 6);
+		let shamt = field(c, 12, 12) << 5 | field(c, 6, 2);
+		let off_w = (field(c, 12, 10) << 3 | field(c, 6, 6) << 2 | field(c, 5, 5) << 6) as i64;
+		let off_d = (field(c, 12, 10) << 3 | field(c, 6, 5) << 6) as i64;
+
+		match (c & 0b11, funct3) {
+			// ---------- quadrant 0: ADDI4SPN, loads and stores ----------
+			(0b00, 0x0) => {
+				let imm = (field(c, 12, 11) << 4 | field(c, 10, 7) << 6 | field(c, 6, 6) << 2 | field(c, 5, 5) << 3) as i64;
+				if imm == 0 { Illegal(c) } else { Addi { rd: rs2_p, rs1: 2, imm } }
+			}
+			(0b00, 0x2) => Lw { rd: rs2_p, rs1: rs1_p, imm: off_w },
+			(0b00, 0x3) => Ld { rd: rs2_p, rs1: rs1_p, imm: off_d },
+			(0b00, 0x6) => Sw { rs1: rs1_p, rs2: rs2_p, imm: off_w },
+			(0b00, 0x7) => Sd { rs1: rs1_p, rs2: rs2_p, imm: off_d },
+
+			// ---------- quadrant 1: immediates, math, jumps, branches ----------
+			(0b01, 0x0) => Addi { rd, rs1: rd, imm: imm6 },
+			(0b01, 0x1) if rd != 0 => Addiw { rd, rs1: rd, imm: imm6 },
+			(0b01, 0x2) => Addi { rd, rs1: 0, imm: imm6 },
+			(0b01, 0x3) if rd == 2 => {
+				let imm = sign_extend(field(c, 12, 12) << 9 | field(c, 6, 6) << 4 | field(c, 5, 5) << 6
+				| field(c, 4, 3) << 7 | field(c, 2, 2) << 5, 10);
+				if imm == 0 { Illegal(c) } else { Addi { rd: 2, rs1: 2, imm } }
+			}
+			(0b01, 0x3) if imm6 != 0 => Lui { rd, imm: imm6 << 12 },
+			(0b01, 0x4) => match (field(c, 11, 10), field(c, 12, 12), field(c, 6, 5)) {
+				(0b00, _, _) => Srli { rd: rs1_p, rs1: rs1_p, shamt },
+				(0b01, _, _) => Srai { rd: rs1_p, rs1: rs1_p, shamt },
+				(0b10, _, _) => Andi { rd: rs1_p, rs1: rs1_p, imm: imm6 },
+				(0b11, 0, 0b00) => Sub { rd: rs1_p, rs1: rs1_p, rs2: rs2_p },
+				(0b11, 0, 0b01) => Xor { rd: rs1_p, rs1: rs1_p, rs2: rs2_p },
+				(0b11, 0, 0b10) => Or { rd: rs1_p, rs1: rs1_p, rs2: rs2_p },
+				(0b11, 0, 0b11) => And { rd: rs1_p, rs1: rs1_p, rs2: rs2_p },
+				(0b11, 1, 0b00) => Subw { rd: rs1_p, rs1: rs1_p, rs2: rs2_p },
+				(0b11, 1, 0b01) => Addw { rd: rs1_p, rs1: rs1_p, rs2: rs2_p },
+				_ => Illegal(c),
+			},
+			(0b01, 0x5) => {
+				let offset = sign_extend(field(c, 12, 12) << 11 | field(c, 11, 11) << 4 | field(c, 10, 9) << 8
+				| field(c, 8, 8) << 10 | field(c, 7, 7) << 6 | field(c, 6, 6) << 7
+				| field(c, 5, 3) << 1 | field(c, 2, 2) << 5, 12);
+				Jal { rd: 0, offset }
+			}
+			(0b01, 0x6 | 0x7) => {
+				let offset = sign_extend(field(c, 12, 12) << 8 | field(c, 11, 10) << 3 | field(c, 6, 5) << 6
+				| field(c, 4, 3) << 1 | field(c, 2, 2) << 5, 9);
+				if funct3 == 0x6 { Beq { rs1: rs1_p, rs2: 0, offset } } else { Bne { rs1: rs1_p, rs2: 0, offset } }
+			}
+
+			// ---------- quadrant 2: SLLI, sp loads/stores, MV, ADD, JR, JALR ----------
+			(0b10, 0x0) => Slli { rd, rs1: rd, shamt },
+			(0b10, 0x2) if rd != 0 => Lw { rd, rs1: 2, imm: (field(c, 12, 12) << 5 | field(c, 6, 4) << 2 | field(c, 3, 2) << 6) as i64 },
+			(0b10, 0x3) if rd != 0 => Ld { rd, rs1: 2, imm: (field(c, 12, 12) << 5 | field(c, 6, 5) << 3 | field(c, 4, 2) << 6) as i64 },
+			(0b10, 0x4) => match (field(c, 12, 12), rd, rs2) {
+				(0, 0, 0) => Illegal(c),
+				(0, _, 0) => Jalr { rd: 0, rs1: rd, imm: 0 },
+				(0, _, _) => Add { rd, rs1: 0, rs2 },
+				(1, 0, 0) => Ebreak,
+				(1, _, 0) => Jalr { rd: 1, rs1: rd, imm: 0 },
+				_ => Add { rd, rs1: rd, rs2 },
+			},
+			(0b10, 0x6) => Sw { rs1: 2, rs2, imm: (field(c, 12, 9) << 2 | field(c, 8, 7) << 6) as i64 },
+			(0b10, 0x7) => Sd { rs1: 2, rs2, imm: (field(c, 12, 10) << 3 | field(c, 9, 7) << 6) as i64 },
+
+			_ => Illegal(c),
+		}
+	}
+
+
+	// len comes from fetch (2 or 4), we need it for the next pc and for the jal/jalr return address
+	pub fn execute_instruction(x: &mut [u64; 32], mem: &mut [u8], pc: &mut u64, reservation: &mut Option<u64>, instr: Instruction, len: u64) -> bool {
 		let cur_pc: u64 = *pc;
-		let mut next_pc: u64 = cur_pc.wrapping_add(4);
+		let mut next_pc: u64 = cur_pc.wrapping_add(len);
 		let mut halt = false;
 
 		// Two casting rules used everywhere below:
@@ -308,6 +475,22 @@ impl Instruction {
 			Instruction::Sra { rd, rs1, rs2 } => x[rd] = ((x[rs1] as i64) >> (x[rs2] & 0x3F)) as u64,
 			Instruction::Or { rd, rs1, rs2 } => x[rd] = x[rs1] | x[rs2],
 			Instruction::And { rd, rs1, rs2 } => x[rd] = x[rs1] & x[rs2],
+
+			// ---------- M ----------
+			// the MULH ones give the top half of the 128-bit result, the only difference is signed vs unsigned inputs
+			// dividing never crashes in RISC-V: x / 0 is all ones, x % 0 is x, and MIN / -1 is handled by wrapping_div/rem
+			Instruction::Mul { rd, rs1, rs2 } => x[rd] = x[rs1].wrapping_mul(x[rs2]),
+			Instruction::Mulh { rd, rs1, rs2 } => x[rd] = ((x[rs1] as i64 as i128 * x[rs2] as i64 as i128) >> 64) as u64,
+			Instruction::Mulhsu { rd, rs1, rs2 } => x[rd] = ((x[rs1] as i64 as i128 * x[rs2] as i128) >> 64) as u64,
+			Instruction::Mulhu { rd, rs1, rs2 } => x[rd] = ((x[rs1] as u128 * x[rs2] as u128) >> 64) as u64,
+			Instruction::Div { rd, rs1, rs2 } => {
+				x[rd] = if x[rs2] == 0 { u64::MAX } else { (x[rs1] as i64).wrapping_div(x[rs2] as i64) as u64 };
+			}
+			Instruction::Divu { rd, rs1, rs2 } => x[rd] = if x[rs2] == 0 { u64::MAX } else { x[rs1] / x[rs2] },
+			Instruction::Rem { rd, rs1, rs2 } => {
+				x[rd] = if x[rs2] == 0 { x[rs1] } else { (x[rs1] as i64).wrapping_rem(x[rs2] as i64) as u64 };
+			}
+			Instruction::Remu { rd, rs1, rs2 } => x[rd] = if x[rs2] == 0 { x[rs1] } else { x[rs1] % x[rs2] },
 
 			// ---------- I-type arithmetic ----------
 			Instruction::Addi { rd, rs1, imm } => x[rd] = x[rs1].wrapping_add(imm as u64),
@@ -404,13 +587,13 @@ impl Instruction {
 
 			// ---------- Jumps ----------
 			Instruction::Jal { rd, offset } => {
-				x[rd] = cur_pc.wrapping_add(4);
+				x[rd] = cur_pc.wrapping_add(len);
 				next_pc = cur_pc.wrapping_add(offset as u64);
 			}
 			Instruction::Jalr { rd, rs1, imm } => {
 				// compute the target BEFORE writing rd, because rd and rs1 can be the same register
 				let target = x[rs1].wrapping_add(imm as u64) & !1;
-				x[rd] = cur_pc.wrapping_add(4);
+				x[rd] = cur_pc.wrapping_add(len);
 				next_pc = target;
 			}
 
@@ -430,14 +613,65 @@ impl Instruction {
 			Instruction::Srlw { rd, rs1, rs2 } => x[rd] = ((x[rs1] as u32) >> (x[rs2] & 0x1F)) as i32 as u64,
 			Instruction::Sraw { rd, rs1, rs2 } => x[rd] = ((x[rs1] as i32) >> (x[rs2] & 0x1F)) as u64,
 
+			// ---------- M, 32-bit (divuw/remuw get sign-extended) ----------
+			Instruction::Mulw { rd, rs1, rs2 } => x[rd] = (x[rs1] as i32).wrapping_mul(x[rs2] as i32) as u64,
+			Instruction::Divw { rd, rs1, rs2 } => {
+				x[rd] = if x[rs2] as i32 == 0 { u64::MAX } else { (x[rs1] as i32).wrapping_div(x[rs2] as i32) as u64 };
+			}
+			Instruction::Divuw { rd, rs1, rs2 } => {
+				x[rd] = if x[rs2] as u32 == 0 { u64::MAX } else { ((x[rs1] as u32) / (x[rs2] as u32)) as i32 as u64 };
+			}
+			Instruction::Remw { rd, rs1, rs2 } => {
+				x[rd] = if x[rs2] as i32 == 0 { x[rs1] as i32 as u64 } else { (x[rs1] as i32).wrapping_rem(x[rs2] as i32) as u64 };
+			}
+			Instruction::Remuw { rd, rs1, rs2 } => {
+				x[rd] = if x[rs2] as u32 == 0 { x[rs1] as i32 as u64 } else { ((x[rs1] as u32) % (x[rs2] as u32)) as i32 as u64 };
+			}
+
+			// ---------- A ----------
+			// we only have one core, so an atomic is just read, change, write back.
+			// lr remembers the address, sc only writes if it's still the same one (rd = 0 if it worked, 1 if not)
+			Instruction::Lr { rd, rs1, size } => {
+				let addr = aligned(x[rs1], size);
+				x[rd] = amo_extend(read(mem, addr, size), size);
+				*reservation = Some(addr);
+			}
+			Instruction::Sc { rd, rs1, rs2, size } => {
+				let addr = aligned(x[rs1], size);
+				let ok = *reservation == Some(addr);
+				if ok {
+					write(mem, addr, size, x[rs2]);
+				}
+				x[rd] = !ok as u64;
+				*reservation = None;
+			}
+			Instruction::Amo { rd, rs1, rs2, size, op } => {
+				let addr = aligned(x[rs1], size);
+				let old = amo_extend(read(mem, addr, size), size);
+				let src = amo_extend(x[rs2], size);
+				let new = match op {
+					AmoOp::Swap => src,
+					AmoOp::Add => old.wrapping_add(src),
+					AmoOp::Xor => old ^ src,
+					AmoOp::And => old & src,
+					AmoOp::Or => old | src,
+					AmoOp::Min => (old as i64).min(src as i64) as u64,
+					AmoOp::Max => (old as i64).max(src as i64) as u64,
+					AmoOp::Minu => old.min(src),
+					AmoOp::Maxu => old.max(src),
+				};
+				write(mem, addr, size, new);
+				x[rd] = old;
+			}
+
 			// ---------- System ----------
 			Instruction::Ecall => halt = true,
 			Instruction::Ebreak => {
 				println!(concat!(
 					"Debugger\n",
-					"q -- quit\n",
-					"<len> @ <addr> -- print <len> bytes at address <addr>\n",
-					"<reg> -- print register of name <reg> (including pc)"
+					 "q -- quit\n",
+					 "<len> @ <addr> -- print <len> bytes at address <addr>\n",
+					 "<reg> -- print register of name <reg> (including pc)"
 				));
 				loop {
 					eprint!("> ");
