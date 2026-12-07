@@ -218,7 +218,7 @@ pub fn emit_r(instr: &AsmInstr, opcode: u32, funct3: u32, funct7: u32) {
 	        | (rd << 7)
 	        | (funct3 << 12)
 	        | (rs1 << 15)
-			| (rs2 << 20)
+	        | (rs2 << 20)
 	        | (funct7 << 25))
 }
 pub fn emit_i(instr: &AsmInstr, opcode: u32, funct3: u32, paren: bool, srai: bool) {
@@ -244,7 +244,7 @@ pub fn emit_i(instr: &AsmInstr, opcode: u32, funct3: u32, paren: bool, srai: boo
 	}
 
 	if srai {
-		imm |= 0x20 << 5;
+		imm |= 0x10 << 6;
 	}
 	write_u32((opcode)
 	        | (rd << 7)
@@ -271,7 +271,7 @@ pub fn emit_s(instr: &AsmInstr, opcode: u32, funct3: u32) {
 	        | (rs2 << 20)
 	        | (I(imm as u32)(11, 5) << 25))
 }
-pub fn emit_b(instr: &AsmInstr, opcode: u32, funct3: u32, symtab: &HashMap<String, u32>, pc: u32) {
+pub fn emit_b(instr: &AsmInstr, opcode: u32, funct3: u32, symtab: &HashMap<String, u64>, pc: u64) {
 	let rs1: u32;
 	let rs2: u32;
 	let imm: i32;
@@ -312,7 +312,7 @@ pub fn emit_u(instr: &AsmInstr, opcode: u32) {
 	        | (rd << 7)
 	        | ((I(imm as u32)(31, 12) << 12)))
 }
-pub fn emit_j(instr: &AsmInstr, opcode: u32, symtab: &HashMap<String, u32>, pc: u32) {
+pub fn emit_j(instr: &AsmInstr, opcode: u32, symtab: &HashMap<String, u64>, pc: u64) {
 	let rd:  u32;
 	let imm: i32;
 
@@ -320,7 +320,7 @@ pub fn emit_j(instr: &AsmInstr, opcode: u32, symtab: &HashMap<String, u32>, pc: 
 	assert!(instr.args.len() == 2);
 	assert_matches!(instr.args[0], Operand::Direct(_));
 	assert_matches!(instr.args[1], Operand::Direct(_));
-	let label = match instr.args[2] {
+	let label = match instr.args[1] {
 		Operand::Direct(ref l) => l,
 		_                      => unreachable!()
 	};
@@ -336,8 +336,8 @@ pub fn emit_j(instr: &AsmInstr, opcode: u32, symtab: &HashMap<String, u32>, pc: 
 
 pub fn assemble(reader: impl BufRead) {
 	let mut instrs: Vec<AsmInstr> = vec![];
-	let mut pc: u32 = 0;
-	let mut symtab: HashMap<String, u32> = HashMap::new();
+	let mut pc: u64 = 0;
+	let mut symtab: HashMap<String, u64> = HashMap::new();
 
 	//
 	// faza 1
@@ -364,13 +364,13 @@ pub fn assemble(reader: impl BufRead) {
 			"add"   => emit_r(&instr, 0b0110011, 0x0, 0x00),
 			"sub"   => emit_r(&instr, 0b0110011, 0x0, 0x20),
 			"xor"   => emit_r(&instr, 0b0110011, 0x4, 0x00),
-			"slt"   => emit_r(&instr, 0b0110011, 0x6, 0x00),
-			"sltu"  => emit_r(&instr, 0b0110011, 0x7, 0x00),
+			"slt"   => emit_r(&instr, 0b0110011, 0x2, 0x00),
+			"sltu"  => emit_r(&instr, 0b0110011, 0x3, 0x00),
 			"sll"   => emit_r(&instr, 0b0110011, 0x1, 0x00),
 			"srl"   => emit_r(&instr, 0b0110011, 0x5, 0x00),
 			"sra"   => emit_r(&instr, 0b0110011, 0x5, 0x20),
-			"or"    => emit_r(&instr, 0b0110011, 0x2, 0x00),
-			"and"   => emit_r(&instr, 0b0110011, 0x3, 0x00),
+			"or"    => emit_r(&instr, 0b0110011, 0x6, 0x00),
+			"and"   => emit_r(&instr, 0b0110011, 0x7, 0x00),
 			// tip I
 			"addi"  => emit_i(&instr, 0b0010011, 0x0, false, false),
 			"xori"  => emit_i(&instr, 0b0010011, 0x4, false, false),
@@ -386,7 +386,7 @@ pub fn assemble(reader: impl BufRead) {
 			"lw"    => emit_i(&instr, 0b0000011, 0x2,  true, false),
 			"lbu"   => emit_i(&instr, 0b0000011, 0x4,  true, false),
 			"lhu"   => emit_i(&instr, 0b0000011, 0x5,  true, false),
-			"jalr"  => emit_i(&instr, 0b1100111, 0x0, false, false),
+			"jalr"  => emit_i(&instr, 0b1100111, 0x0,  true, false),
 			"ecall" => {
 				assert!(instr.args.len() == 0);
 				write_u32(0x00000073)

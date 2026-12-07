@@ -9,10 +9,10 @@ arg1="$1"
 	exit 1
 }
 
-rm *.o .*.o .o
+rm -f *.o .*.o .o
 cd ..
 cargo build
-cd test
+cd tests
 ../target/debug/asm_bin "$arg1.asm" > "$arg1.o"
 echo ========Cod de asm========
 od -An -v -t x4 -w4 "$arg1.o"
