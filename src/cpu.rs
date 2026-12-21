@@ -1,17 +1,26 @@
 use crate::asm;
 use std::io;
 
+#[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum PrivilegeMode {
+	User = 0,
+	Supervisor = 1,
+	Machine = 3
+}
+
 #[derive(Debug)]
 pub struct Cpu {
 	pub x: [u64; 32],
+	pub csrs: [u64; 4096],
 	pub pc: u64,
 	pub mem: Vec<u8>,
 	pub reservation: Option<u64>,
+	pub privilege: PrivilegeMode
 }
 
 impl Cpu {
 	pub fn new(mem: Vec<u8>) -> Cpu {
-		Cpu{ x: [0; 32], pc: 0, mem: mem, reservation: None }
+		Cpu{ x: [0; 32], csrs: [0; 4096], pc: 0, mem: mem, reservation: None, privilege: PrivilegeMode::Machine }
 	}
 
 	pub fn run(&mut self) {
@@ -21,7 +30,7 @@ impl Cpu {
 			let instr: Instruction = Instruction::decode_instruction(raw);
 			println!("pc={:#06x}  raw={:#010x}  {:?}", &self.pc, raw, instr);
 
-			if Instruction::execute_instruction(&mut self.x, &mut self.mem, &mut self.pc, &mut self.reservation, instr, len){
+			if Instruction::execute_instruction(&mut self.x, &mut self.csrs, &mut self.mem, &mut self.pc, &mut self.reservation, &mut self.privilege, instr, len) {
 				break;
 			}
 		}
@@ -119,6 +128,13 @@ pub enum Instruction {
 	Ecall,
 	Ebreak,
 	Fence,
+	// ---- Csr -----
+	Csrrw  { rd: usize, csr: usize, rs1: usize },
+	Csrrs  { rd: usize, csr: usize, rs1: usize },
+	Csrrc  { rd: usize, csr: usize, rs1: usize },
+	Csrrwi { rd: usize, csr: usize, uimm: u8 },
+	Csrrsi { rd: usize, csr: usize, uimm: u8 },
+	Csrrci { rd: usize, csr: usize, uimm: u8 },
 
 	Illegal(u32),
 }
@@ -148,7 +164,7 @@ fn write(mem: &mut [u8], addr: u64, size: usize, value: u64) {
 
 // grabs bits hi..lo and moves them down to bit 0
 fn field(value: u32, hi: u32, lo: u32) -> u32 {
-	(value >> lo) & ((1 << (hi - lo + 1)) - 1)
+	asm::I(value)(hi as usize, lo as usize)
 }
 
 // atomics have to be aligned; we don't have traps yet so just panic like Illegal
@@ -162,6 +178,14 @@ fn aligned(addr: u64, size: usize) -> u64 {
 // the .W atomics load 32 bits and sign-extend them, same as lw
 fn amo_extend(value: u64, size: usize) -> u64 {
 	if size == 4 { value as i32 as u64 } else { value }
+}
+
+fn read_csr(csrs: &[u64; 4096], privilege: PrivilegeMode, csr: usize) -> u64 {
+	// wip figure out this stuff
+	0
+}
+
+fn write_csr(csrs: &[u64; 4096], privilege: PrivilegeMode, csr: usize, val: u64) {
 }
 
 impl Instruction {
@@ -190,6 +214,9 @@ impl Instruction {
 		let funct7 = instr >> 25;
 		// I-type immediate: used by arithmetic, loads, jalr and addiw
 		let imm_i = sign_extend(instr >> 20, 12);
+
+		let csr = (instr >> 20) as usize;
+		let uimm = field(rs1 as u32, 4, 0) as u8;
 
 		match opcode {
 			// ---------- R-type: ADD ... AND, plus M (MUL ... REMU) which uses funct7 = 0x01 ----------
@@ -359,10 +386,16 @@ impl Instruction {
 				_ => Instruction::Illegal(instr),
 			},
 
-			// ---------- SYSTEM: ECALL, EBREAK ----------
+			// ---------- CSR AND (SYSTEM: ECALL, EBREAK) ----------
 			0b1110011 => match (funct3, instr >> 20) {
-				(0x0, 0x0) => Instruction::Ecall,
-				(0x0, 0x1) => Instruction::Ebreak,
+				(0x0, 0x0) if rd == 0 && rs1 == 0 => Instruction::Ecall,
+				(0x0, 0x1) if rd == 0 && rs1 == 0 => Instruction::Ebreak,
+				(0x1, _)   => Instruction::Csrrw { rd, csr, rs1 },
+				(0x2, _)   => Instruction::Csrrs { rd, csr, rs1 },
+				(0x3, _)   => Instruction::Csrrc { rd, csr, rs1 },
+				(0x5, _)   => Instruction::Csrrwi { rd, csr, uimm },
+				(0x6, _)   => Instruction::Csrrsi { rd, csr, uimm },
+				(0x7, _)   => Instruction::Csrrci { rd, csr, uimm },
 				_ => Instruction::Illegal(instr),
 			},
 
@@ -451,7 +484,8 @@ impl Instruction {
 
 
 	// len comes from fetch (2 or 4), we need it for the next pc and for the jal/jalr return address
-	pub fn execute_instruction(x: &mut [u64; 32], mem: &mut [u8], pc: &mut u64, reservation: &mut Option<u64>, instr: Instruction, len: u64) -> bool {
+	pub fn execute_instruction(x: &mut [u64; 32], csrs: &mut [u64; 4096], mem: &mut [u8], pc: &mut u64, reservation: &mut Option<u64>, privilege: &mut PrivilegeMode,
+	                           instr: Instruction, len: u64) -> bool {
 		let cur_pc: u64 = *pc;
 		let mut next_pc: u64 = cur_pc.wrapping_add(len);
 		let mut halt = false;
@@ -663,6 +697,50 @@ impl Instruction {
 				write(mem, addr, size, new);
 				x[rd] = old;
 			}
+			// ---------- Csr ----------
+			// https://docs.riscv.org/reference/isa/v20260120/unpriv/zicsr.html#csrsideeffects
+			Instruction::Csrrw { rd, csr, rs1 } => {
+				let old = if rd == 0 { 0 } else {
+					read_csr(csrs, *privilege, csr)
+				};
+				write_csr(csrs, *privilege, csr, x[rs1]);
+				if rd != 0 { x[rd] = old }
+			},
+			Instruction::Csrrs { rd, csr, rs1 } => {
+				let old = read_csr(csrs, *privilege, csr);
+				if rs1 != 0 {
+					write_csr(csrs, *privilege, csr, old | x[rs1])
+				}
+				x[rd] = old
+			},
+			Instruction::Csrrc { rd, csr, rs1 } => {
+				let old = read_csr(csrs, *privilege, csr);
+				if rs1 != 0 {
+					write_csr(csrs, *privilege, csr, old & !x[rs1])
+				}
+				x[rd] = old
+			},
+			Instruction::Csrrwi { rd, csr, uimm } => {
+				let old = if rd == 0 { 0 } else {
+					read_csr(csrs, *privilege, csr)
+				};
+				write_csr(csrs, *privilege, csr, uimm as u64);
+				if rd != 0 { x[rd] = old }
+			},
+			Instruction::Csrrsi { rd, csr, uimm } => {
+				let old = read_csr(csrs, *privilege, csr);
+				if uimm != 0 {
+					write_csr(csrs, *privilege, csr, old | (uimm as u64))
+				}
+				x[rd] = old
+			},
+			Instruction::Csrrci { rd, csr, uimm } => {
+				let old = read_csr(csrs, *privilege, csr);
+				if uimm != 0 {
+					write_csr(csrs, *privilege, csr, old & !(uimm as u64))
+				}
+				x[rd] = old
+			},
 
 			// ---------- System ----------
 			Instruction::Ecall => halt = true,
